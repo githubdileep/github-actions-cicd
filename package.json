@@ -10,6 +10,11 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --env-file=.env --watch src/server.js",
+    "provision": "node scripts/provision-env.js",
+    "provision:dev": "node scripts/provision-env.js --env dev --write-dotenv",
+    "provision:stage": "node scripts/provision-env.js --env stage --write-dotenv",
+    "provision:prod": "node scripts/provision-env.js --env prod --write-dotenv",
+    "validate:env-defs": "node scripts/validate-env-defs.js",
     "check:env": "node scripts/check-env.js",
     "check:env:json": "node scripts/check-env.js --json",
     "smoke": "node scripts/smoke-test.js",

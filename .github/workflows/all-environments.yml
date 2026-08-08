@@ -1,0 +1,46 @@
+name: All environments
+
+# Provisions every folder under github-env/ in one run so you can compare
+# dev / stage / prod side by side in a single job summary.
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly drift check: catches a secret that was rotated or deleted.
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: ${{ matrix.env }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, stage, prod]
+
+    environment: ${{ matrix.env }}
+
+    env:
+      ENV_TARGET: ${{ matrix.env }}
+      BUILD_SHA: ${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - run: node scripts/validate-env-defs.js
+
+      - name: Provision github-env/${{ matrix.env }}
+        env:
+          VARS_CONTEXT: ${{ toJSON(vars) }}
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+        run: node scripts/provision-env.js --summary
+
+      - name: Verify and smoke test
+        run: |
+          node scripts/check-env.js
+          node scripts/smoke-test.js

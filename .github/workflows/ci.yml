@@ -1,131 +1,124 @@
 name: CI
 
+# dev branch   -> github-env/dev/env.json   -> GitHub Environment "dev"
+# stage branch -> github-env/stage/env.json -> GitHub Environment "stage"
+# prod branch  -> github-env/prod/env.json  -> GitHub Environment "prod"
 on:
   push:
-    branches: [main]
+    branches: [dev, stage, prod, main]
   pull_request:
-    branches: [main]
+    branches: [dev, stage, prod]
   workflow_dispatch:
-
-# Workflow-level env: visible to every job and step.
-env:
-  APP_NAME: ${{ vars.APP_NAME || 'VoltMart Electronics' }}
-  CURRENCY: ${{ vars.CURRENCY || 'USD' }}
-  SUPPORT_EMAIL: ${{ vars.SUPPORT_EMAIL || 'support@voltmart.test' }}
-  BUILD_SHA: ${{ github.sha }}
 
 permissions:
   contents: read
 
 jobs:
-  env-provisioning:
-    name: Verify env provisioning (${{ matrix.environment }})
+  # Reads github-env/ without touching any secret, so it needs no environment
+  # binding and can decide which environment the next job should bind to.
+  resolve:
+    name: Resolve environment from branch
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        environment: [development, staging, production]
-
-    # Binds `vars` and `secrets` to the GitHub Environment of the same name.
-    environment: ${{ matrix.environment }}
-
-    # Job-level env: environment-scoped values win over repo-level ones.
-    env:
-      APP_ENV: ${{ vars.APP_ENV || matrix.environment }}
-      API_BASE_URL: ${{ vars.API_BASE_URL || 'http://localhost:3000' }}
-      FEATURE_FLAG_PROMOS: ${{ vars.FEATURE_FLAG_PROMOS || 'false' }}
-      FEATURE_FLAG_REVIEWS: ${{ vars.FEATURE_FLAG_REVIEWS || 'false' }}
-      STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
-      PAYMENT_GATEWAY_SECRET: ${{ secrets.PAYMENT_GATEWAY_SECRET }}
-      ANALYTICS_TOKEN: ${{ secrets.ANALYTICS_TOKEN }}
-
+    outputs:
+      environment: ${{ steps.pick.outputs.environment }}
+      github_environment: ${{ steps.pick.outputs.github_environment }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      # Secrets are auto-masked in logs. Anything you derive from them is not,
-      # so add-mask any transformed value before printing it.
-      - name: Register extra log masks
-        run: |
-          echo "::add-mask::${{ secrets.STORE_API_KEY }}"
-          echo "::add-mask::${{ secrets.PAYMENT_GATEWAY_SECRET }}"
+      - name: Validate github-env definitions
+        run: node scripts/validate-env-defs.js
 
-      # Fail early and loudly if the environment was not configured.
-      - name: Assert required secrets exist
-        run: |
-          missing=""
-          [ -n "$STORE_API_KEY" ] || missing="$missing STORE_API_KEY"
-          [ -n "$PAYMENT_GATEWAY_SECRET" ] || missing="$missing PAYMENT_GATEWAY_SECRET"
-          if [ -n "$missing" ]; then
-            echo "::error title=Secrets not provisioned::Missing:$missing for environment '${{ matrix.environment }}'"
-            exit 1
-          fi
-          echo "Both secrets are present (lengths: ${#STORE_API_KEY}, ${#PAYMENT_GATEWAY_SECRET})."
+      - name: Pick environment for this branch
+        id: pick
+        env:
+          # main is not an environment branch; fall back to dev for CI.
+          ENV_TARGET: ${{ (github.ref_name == 'main' && 'dev') || '' }}
+        run: node scripts/provision-env.js
 
-      - name: Env provisioning report
+      - name: Show decision
+        run: |
+          echo "branch  : ${{ github.head_ref || github.ref_name }}"
+          echo "folder  : github-env/${{ steps.pick.outputs.environment }}"
+          echo "gh env  : ${{ steps.pick.outputs.github_environment }}"
+
+  provision:
+    name: Provision ${{ needs.resolve.outputs.environment }}
+    needs: resolve
+    runs-on: ubuntu-latest
+
+    # Binds vars/secrets to the GitHub Environment named in the JSON file.
+    environment: ${{ needs.resolve.outputs.github_environment }}
+
+    env:
+      ENV_TARGET: ${{ needs.resolve.outputs.environment }}
+      BUILD_SHA: ${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # The whole vars/secrets bundles are handed to the script so the JSON file
+      # stays the single source of truth for *which* names matter. Values are
+      # masked by the runner; the script also re-masks them explicitly.
+      - name: Provision from github-env/${{ needs.resolve.outputs.environment }}/env.json
+        id: provision
+        env:
+          VARS_CONTEXT: ${{ toJSON(vars) }}
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+        run: node scripts/provision-env.js --summary
+
+      # Everything below reads plain env vars: provisioning already happened.
+      - name: Verify the app sees the provisioned values
         run: node scripts/check-env.js --summary
 
-      # Values written to $GITHUB_ENV are available to *later* steps.
-      - name: Derive a value into GITHUB_ENV
-        run: |
-          echo "RELEASE_TAG=${APP_ENV}-$(date -u +%Y%m%d)-${BUILD_SHA:0:7}" >> "$GITHUB_ENV"
-
-      - name: Build with provisioned config
+      - name: Build
         run: node scripts/build-info.js
 
-      - name: Smoke test the store
-        # Step-level env overrides job/workflow level for this step only.
-        env:
-          PORT: '3100'
+      - name: Smoke test
         run: node scripts/smoke-test.js
 
-      - name: Confirm GITHUB_ENV propagation
-        run: |
-          echo "RELEASE_TAG=$RELEASE_TAG"
-          test -n "$RELEASE_TAG"
-
-      - name: Boot the server and hit it over HTTP
-        env:
-          PORT: '3000'
+      - name: Boot the store and curl it
         run: |
           node src/server.js & server_pid=$!
           for i in $(seq 1 20); do
-            curl -fsS "http://127.0.0.1:3000/api/health" >/dev/null 2>&1 && break
+            curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 && break
             sleep 0.5
           done
           echo "--- /api/health ---"
-          curl -fsS http://127.0.0.1:3000/api/health
+          curl -fsS "http://127.0.0.1:${PORT}/api/health"
           echo "--- /api/config ---"
-          curl -fsS http://127.0.0.1:3000/api/config
+          curl -fsS "http://127.0.0.1:${PORT}/api/config"
           echo "--- /api/env-report (secrets masked by the app) ---"
-          curl -fsS http://127.0.0.1:3000/api/env-report
+          curl -fsS "http://127.0.0.1:${PORT}/api/env-report"
           kill $server_pid
 
       - name: Upload build info
         uses: actions/upload-artifact@v4
         with:
-          name: build-info-${{ matrix.environment }}
+          name: build-info-${{ needs.resolve.outputs.environment }}
           path: dist/build-info.json
           if-no-files-found: error
 
+  # Proves the gate is real: with no secrets bound, provisioning must fail.
   negative-check:
-    name: Missing vars must fail the build
+    name: Missing secrets must fail
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-
-      # Proves the gate actually works: with no secrets provisioned the
-      # checker must exit non-zero.
-      - name: check-env exits 1 without secrets
+      - name: provision-env exits non-zero without secrets
+        env:
+          ENV_TARGET: prod
         run: |
-          if node scripts/check-env.js; then
-            echo "::error::check-env passed with no secrets provisioned - the gate is broken"
+          if node scripts/provision-env.js; then
+            echo "::error::Provisioning passed with no secrets bound - the gate is broken"
             exit 1
           fi
-          echo "Gate works: missing required variables were rejected."
+          echo "Gate works: missing required secrets were rejected."

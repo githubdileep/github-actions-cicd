@@ -1,50 +1,38 @@
 name: Env provisioning check (manual)
 
-# Run this from the Actions tab to verify one environment on demand.
+# Verify one folder under github-env/ on demand, independent of the branch.
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: 'GitHub Environment to read vars/secrets from'
+        description: 'Which github-env/<folder> to provision'
         type: choice
         required: true
-        default: development
-        options: [development, staging, production]
-      show_defaults_as_failure:
-        description: 'Treat "fell back to default" as a failure'
+        default: dev
+        options: [dev, stage, prod]
+      strict:
+        description: 'Fail if any optional secret is missing too'
         type: boolean
         default: false
 
-run-name: Env check for ${{ inputs.environment }} by @${{ github.actor }}
+run-name: Provision ${{ inputs.environment }} (requested by @${{ github.actor }})
 
 permissions:
   contents: read
 
 jobs:
-  inspect:
-    name: Inspect ${{ inputs.environment }}
+  provision:
+    name: Provision ${{ inputs.environment }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
 
     env:
-      # Repository-level variables
-      APP_NAME: ${{ vars.APP_NAME }}
-      CURRENCY: ${{ vars.CURRENCY }}
-      SUPPORT_EMAIL: ${{ vars.SUPPORT_EMAIL }}
-      # Environment-level variables (same names as repo vars are shadowed here)
-      APP_ENV: ${{ vars.APP_ENV }}
-      API_BASE_URL: ${{ vars.API_BASE_URL }}
-      FEATURE_FLAG_PROMOS: ${{ vars.FEATURE_FLAG_PROMOS }}
-      FEATURE_FLAG_REVIEWS: ${{ vars.FEATURE_FLAG_REVIEWS }}
-      # Secrets
-      STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
-      PAYMENT_GATEWAY_SECRET: ${{ secrets.PAYMENT_GATEWAY_SECRET }}
-      ANALYTICS_TOKEN: ${{ secrets.ANALYTICS_TOKEN }}
+      ENV_TARGET: ${{ inputs.environment }}
       BUILD_SHA: ${{ github.sha }}
 
     outputs:
-      provisioned: ${{ steps.report.outputs.provisioned }}
-      total: ${{ steps.report.outputs.total }}
+      app_env: ${{ steps.provision.outputs.app_env }}
+      secrets_provisioned: ${{ steps.provision.outputs.secrets_provisioned }}
 
     steps:
       - uses: actions/checkout@v4
@@ -52,46 +40,44 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Which contexts resolved?
-        run: |
-          echo "Selected environment : ${{ inputs.environment }}"
-          echo "vars.APP_ENV set     : ${{ vars.APP_ENV != '' }}"
-          echo "vars.API_BASE_URL set: ${{ vars.API_BASE_URL != '' }}"
-          echo "STORE_API_KEY set    : ${{ secrets.STORE_API_KEY != '' }}"
-          echo "PAYMENT secret set   : ${{ secrets.PAYMENT_GATEWAY_SECRET != '' }}"
-          echo "ANALYTICS_TOKEN set  : ${{ secrets.ANALYTICS_TOKEN != '' }}"
+      - name: Validate definitions
+        run: node scripts/validate-env-defs.js
 
-      - name: Provisioning report
-        id: report
+      - name: What did GitHub bind?
         run: |
-          node scripts/check-env.js --summary
-          node scripts/check-env.js --json > env-report.json
-          provisioned=$(node -e "const r=require('./env-report.json');console.log(r.variables.filter(v=>v.provided).length)")
-          total=$(node -e "const r=require('./env-report.json');console.log(r.variables.length)")
-          defaults=$(node -e "const r=require('./env-report.json');console.log(r.usingDefault.join(','))")
-          echo "provisioned=$provisioned" >> "$GITHUB_OUTPUT"
-          echo "total=$total" >> "$GITHUB_OUTPUT"
-          echo "defaults=$defaults" >> "$GITHUB_OUTPUT"
+          echo "GitHub Environment : ${{ inputs.environment }}"
+          echo "vars bound         : ${{ toJSON(vars) != '{}' && 'yes' || 'none' }}"
+          echo "STORE_API_KEY set  : ${{ secrets.STORE_API_KEY != '' }}"
+          echo "PAYMENT secret set : ${{ secrets.PAYMENT_GATEWAY_SECRET != '' }}"
+          echo "ANALYTICS_TOKEN set: ${{ secrets.ANALYTICS_TOKEN != '' }}"
 
-      - name: Fail on fallback defaults
-        if: ${{ inputs.show_defaults_as_failure && steps.report.outputs.defaults != '' }}
-        run: |
-          echo "::error title=Unprovisioned variables::Fell back to defaults: ${{ steps.report.outputs.defaults }}"
-          exit 1
+      - name: Provision from github-env/${{ inputs.environment }}/env.json
+        id: provision
+        env:
+          VARS_CONTEXT: ${{ toJSON(vars) }}
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+        run: node scripts/provision-env.js --summary
 
-      - name: Smoke test against the provisioned environment
+      - name: Strict mode — every listed secret must be present
+        if: ${{ inputs.strict }}
+        env:
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+        run: node scripts/check-env.js --summary
+
+      - name: Report
+        run: node scripts/check-env.js --json > env-report.json
+
+      - name: Smoke test
         run: node scripts/smoke-test.js
 
-      - name: Upload report
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: env-report-${{ inputs.environment }}
           path: env-report.json
 
   verdict:
-    needs: inspect
+    needs: provision
     runs-on: ubuntu-latest
     steps:
-      - name: Summarise
-        run: |
-          echo "### ${{ inputs.environment }}: ${{ needs.inspect.outputs.provisioned }}/${{ needs.inspect.outputs.total }} variables provisioned" >> "$GITHUB_STEP_SUMMARY"
+      - run: |
+          echo "### ${{ inputs.environment }} provisioned — APP_ENV=${{ needs.provision.outputs.app_env }}, ${{ needs.provision.outputs.secrets_provisioned }} secret(s) bound" >> "$GITHUB_STEP_SUMMARY"
