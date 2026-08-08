@@ -36,7 +36,9 @@ jobs:
         env:
           # main is not an environment branch; fall back to dev for CI.
           ENV_TARGET: ${{ (github.ref_name == 'main' && 'dev') || '' }}
-        run: node scripts/provision-env.js
+        # This job binds no environment on purpose, so no secrets are available
+        # here and the secret check has to be skipped.
+        run: node scripts/provision-env.js --skip-secret-check
 
       - name: Show decision
         run: |

@@ -34,6 +34,15 @@ Rules the validator enforces:
 - A `secrets` entry with a `value` key is rejected. Secret values live in GitHub only.
 - Every variable and secret marked `required` in `src/config.js` must be listed.
 - Two folders cannot claim the same branch.
+- A value shaped like a real credential (AWS key ID, GitHub token, private key, JWT,
+  high-entropy string under a credential-ish name) is a hard error. Obvious placeholders
+  pass, and a credential-sounding *name* is only a warning.
+
+## These variables are not secret
+
+Anything in `variables` is committed in plain text and synced to GitHub Environment
+**variables**, which any workflow run can print. Never put a real credential here, even
+one that "only" works in dev. Put the name in `secrets` and the value in GitHub.
 
 ## Value precedence
 

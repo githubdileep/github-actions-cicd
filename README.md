@@ -40,6 +40,45 @@ Secret values never reach the browser or the logs. The report shows length plus 
 disclosing it. Give each environment a different secret value and the differing
 fingerprints are your proof that environment scoping works.
 
+## Pushing the JSON into GitHub Environment variables
+
+`provision-env.js` injects values into a running job. `sync-github-env.js` goes the other
+direction: it writes the `variables` block into **Settings → Environments → \<name\> →
+Variables**, so the GitHub UI mirrors the committed file. `sync-env-vars.yml` runs it.
+
+| Trigger | Behaviour |
+| --- | --- |
+| PR into `dev`/`stage`/`prod` touching `github-env/**` | dry run, prints the create/update plan, changes nothing |
+| Merge/push to `dev`/`stage`/`prod` | applies the plan, reads the values back to verify |
+| Manual dispatch | pick an environment, optional `prune` |
+
+The environment name comes from `githubEnvironment` in the JSON, never from the branch
+name, and the script fails with the list of existing environments if it does not match.
+That avoids silently creating a stray environment.
+
+One setup step is required: **the built-in `GITHUB_TOKEN` cannot write environment
+variables.** Create a PAT and add it as a repository secret named `ENV_SYNC_TOKEN`.
+
+- Fine-grained: repository permission **Environments — read and write** (this is the one
+  that governs environment variables; the separate "Variables" permission only covers
+  repo/org-level variables).
+- Classic: `repo` scope.
+
+Per [GitHub's variables API docs](https://docs.github.com/en/rest/actions/variables), the
+endpoints used are `GET/POST /repos/{owner}/{repo}/environments/{env}/variables` and
+`PATCH`/`DELETE` on `.../variables/{name}`.
+
+Local equivalents:
+
+```cmd
+set ENV_SYNC_TOKEN=ghp_yourtoken
+npm run sync:plan -- --env dev     :: dry run
+npm run sync:apply -- --env dev    :: write it
+```
+
+Without a token, `sync:plan` still prints an offline plan from the JSON, which is what
+happens on pull requests from forks.
+
 ## GitHub setup
 
 You already created the three environments. Confirm they are named `dev`, `stage` and
@@ -111,6 +150,8 @@ provisioning report.
 | `npm run provision:dev` | provision dev (or `:stage` / `:prod`) and write `.env` |
 | `npm run provision` | provision whatever the current git branch maps to |
 | `npm run validate:env-defs` | lint every `github-env/*/env.json` |
+| `npm run sync:plan -- --env dev` | show what would change in the GitHub Environment |
+| `npm run sync:apply -- --env dev` | write the JSON's variables into GitHub |
 | `npm run check:env` | table of every variable, exits 1 if a required one is missing |
 | `npm run smoke` | 21 assertions that the API reflects the provisioned config |
 | `npm run build` | write `dist/build-info.json` from the current env |
@@ -136,8 +177,10 @@ src/config.js                env schema, validation, masking, fingerprints
 src/server.js                zero-dependency HTTP server + API
 src/products.js              catalog
 public/                      storefront UI and the diagnostics table
+src/env-defs.js              shared folder discovery + branch -> environment mapping
 scripts/provision-env.js     resolves a folder, merges vars/secrets, fills $GITHUB_ENV
-scripts/validate-env-defs.js lints the JSON definitions
+scripts/sync-github-env.js   writes the JSON's variables into the GitHub Environment
+scripts/validate-env-defs.js lints the JSON definitions, blocks committed credentials
 scripts/check-env.js         verification gate + job summary writer
 scripts/smoke-test.js        end-to-end assertions
 scripts/build-info.js        bakes config into dist/build-info.json
