@@ -1,0 +1,18 @@
+{
+  "name": "voltmart-electronics-store",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sample electronics store used to verify environment variable provisioning through GitHub Actions",
+  "type": "module",
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --env-file=.env --watch src/server.js",
+    "check:env": "node scripts/check-env.js",
+    "check:env:json": "node scripts/check-env.js --json",
+    "smoke": "node scripts/smoke-test.js",
+    "build": "node scripts/build-info.js"
+  }
+}

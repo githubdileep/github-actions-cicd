@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Workflow-level env: visible to every job and step.
+env:
+  APP_NAME: ${{ vars.APP_NAME || 'VoltMart Electronics' }}
+  CURRENCY: ${{ vars.CURRENCY || 'USD' }}
+  SUPPORT_EMAIL: ${{ vars.SUPPORT_EMAIL || 'support@voltmart.test' }}
+  BUILD_SHA: ${{ github.sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  env-provisioning:
+    name: Verify env provisioning (${{ matrix.environment }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [development, staging, production]
+
+    # Binds `vars` and `secrets` to the GitHub Environment of the same name.
+    environment: ${{ matrix.environment }}
+
+    # Job-level env: environment-scoped values win over repo-level ones.
+    env:
+      APP_ENV: ${{ vars.APP_ENV || matrix.environment }}
+      API_BASE_URL: ${{ vars.API_BASE_URL || 'http://localhost:3000' }}
+      FEATURE_FLAG_PROMOS: ${{ vars.FEATURE_FLAG_PROMOS || 'false' }}
+      FEATURE_FLAG_REVIEWS: ${{ vars.FEATURE_FLAG_REVIEWS || 'false' }}
+      STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
+      PAYMENT_GATEWAY_SECRET: ${{ secrets.PAYMENT_GATEWAY_SECRET }}
+      ANALYTICS_TOKEN: ${{ secrets.ANALYTICS_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Secrets are auto-masked in logs. Anything you derive from them is not,
+      # so add-mask any transformed value before printing it.
+      - name: Register extra log masks
+        run: |
+          echo "::add-mask::${{ secrets.STORE_API_KEY }}"
+          echo "::add-mask::${{ secrets.PAYMENT_GATEWAY_SECRET }}"
+
+      # Fail early and loudly if the environment was not configured.
+      - name: Assert required secrets exist
+        run: |
+          missing=""
+          [ -n "$STORE_API_KEY" ] || missing="$missing STORE_API_KEY"
+          [ -n "$PAYMENT_GATEWAY_SECRET" ] || missing="$missing PAYMENT_GATEWAY_SECRET"
+          if [ -n "$missing" ]; then
+            echo "::error title=Secrets not provisioned::Missing:$missing for environment '${{ matrix.environment }}'"
+            exit 1
+          fi
+          echo "Both secrets are present (lengths: ${#STORE_API_KEY}, ${#PAYMENT_GATEWAY_SECRET})."
+
+      - name: Env provisioning report
+        run: node scripts/check-env.js --summary
+
+      # Values written to $GITHUB_ENV are available to *later* steps.
+      - name: Derive a value into GITHUB_ENV
+        run: |
+          echo "RELEASE_TAG=${APP_ENV}-$(date -u +%Y%m%d)-${BUILD_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Build with provisioned config
+        run: node scripts/build-info.js
+
+      - name: Smoke test the store
+        # Step-level env overrides job/workflow level for this step only.
+        env:
+          PORT: '3100'
+        run: node scripts/smoke-test.js
+
+      - name: Confirm GITHUB_ENV propagation
+        run: |
+          echo "RELEASE_TAG=$RELEASE_TAG"
+          test -n "$RELEASE_TAG"
+
+      - name: Boot the server and hit it over HTTP
+        env:
+          PORT: '3000'
+        run: |
+          node src/server.js & server_pid=$!
+          for i in $(seq 1 20); do
+            curl -fsS "http://127.0.0.1:3000/api/health" >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          echo "--- /api/health ---"
+          curl -fsS http://127.0.0.1:3000/api/health
+          echo "--- /api/config ---"
+          curl -fsS http://127.0.0.1:3000/api/config
+          echo "--- /api/env-report (secrets masked by the app) ---"
+          curl -fsS http://127.0.0.1:3000/api/env-report
+          kill $server_pid
+
+      - name: Upload build info
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-info-${{ matrix.environment }}
+          path: dist/build-info.json
+          if-no-files-found: error
+
+  negative-check:
+    name: Missing vars must fail the build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Proves the gate actually works: with no secrets provisioned the
+      # checker must exit non-zero.
+      - name: check-env exits 1 without secrets
+        run: |
+          if node scripts/check-env.js; then
+            echo "::error::check-env passed with no secrets provisioned - the gate is broken"
+            exit 1
+          fi
+          echo "Gate works: missing required variables were rejected."

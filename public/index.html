@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VoltMart Electronics</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="env-banner" class="env-banner" role="status">Loading runtime configuration…</div>
+
+    <header class="site-header">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">⚡</span>
+        <h1 id="store-name">VoltMart</h1>
+      </div>
+      <nav aria-label="Store sections">
+        <a href="#catalog">Catalog</a>
+        <a href="#diagnostics">Env diagnostics</a>
+        <a id="support-link" href="mailto:support@voltmart.test">Support</a>
+      </nav>
+      <button id="cart-toggle" class="cart-toggle" aria-expanded="false" aria-controls="cart-panel">
+        Cart <span id="cart-count" class="badge">0</span>
+      </button>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h2>Electronics that just work</h2>
+        <p>
+          A deliberately small storefront. Every price, flag and label on this page comes from an
+          environment variable, so you can see exactly what your pipeline provisioned.
+        </p>
+      </section>
+
+      <section id="catalog" aria-labelledby="catalog-heading">
+        <div class="section-head">
+          <h2 id="catalog-heading">Catalog</h2>
+          <label class="filter">
+            Category
+            <select id="category-filter"><option value="all">All</option></select>
+          </label>
+        </div>
+        <ul id="product-grid" class="product-grid"></ul>
+      </section>
+
+      <section id="diagnostics" aria-labelledby="diagnostics-heading">
+        <div class="section-head">
+          <h2 id="diagnostics-heading">Environment variable provisioning</h2>
+          <button id="refresh-report" class="ghost">Refresh</button>
+        </div>
+        <p class="hint">
+          Secret values are never sent to the browser. Presence, length and a short SHA-256
+          fingerprint are enough to confirm the right secret was injected.
+        </p>
+        <div class="table-wrap">
+          <table id="env-table">
+            <caption id="env-caption">Reading /api/env-report…</caption>
+            <thead>
+              <tr>
+                <th scope="col">Variable</th>
+                <th scope="col">Value</th>
+                <th scope="col">Expected source</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <aside id="cart-panel" class="cart-panel" hidden aria-labelledby="cart-heading">
+      <h2 id="cart-heading">Your cart</h2>
+      <ul id="cart-items" class="cart-items"></ul>
+      <p class="cart-total">Total <strong id="cart-total">—</strong></p>
+      <button id="checkout" class="primary" disabled>Checkout</button>
+      <p id="checkout-result" class="checkout-result" role="status"></p>
+    </aside>
+
+    <footer>
+      <span id="footer-build">build: unknown</span>
+      <span id="footer-env">env: unknown</span>
+    </footer>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
