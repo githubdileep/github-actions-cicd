@@ -1,0 +1,140 @@
+name: Sync env vars to GitHub Environment
+
+# Mirrors github-env/<env>/env.json into Settings > Environments > <env> > Variables.
+#
+#   pull request -> dry run, posts the plan in the job summary, changes nothing
+#   merge/push   -> applies the plan, then reads the values back to verify
+on:
+  pull_request:
+    branches: [dev, stage, prod]
+    paths: ['github-env/**']
+  push:
+    branches: [dev, stage, prod]
+    paths: ['github-env/**']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Which github-env/<folder> to sync'
+        type: choice
+        required: true
+        default: dev
+        options: [dev, stage, prod]
+      prune:
+        description: 'Delete environment variables that are not in the JSON'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Reads the JSON only. The environment name comes from the file, never from the
+  # branch name, so a mismatch fails loudly instead of silently creating a new
+  # GitHub Environment.
+  resolve:
+    name: Resolve target
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.pick.outputs.environment }}
+      github_environment: ${{ steps.pick.outputs.github_environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate definitions
+        run: node scripts/validate-env-defs.js
+
+      - name: Resolve
+        id: pick
+        env:
+          ENV_TARGET: ${{ inputs.environment || '' }}
+        run: node scripts/provision-env.js --skip-secret-check
+
+  plan:
+    name: Plan (dry run)
+    needs: resolve
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # No environment binding here: a dry run must not create a deployment or
+      # wait for a reviewer. Falls back to an offline plan without a token,
+      # e.g. on a pull request from a fork.
+      - name: Dry run
+        env:
+          ENV_SYNC_TOKEN: ${{ secrets.ENV_SYNC_TOKEN }}
+          ENV_TARGET: ${{ needs.resolve.outputs.environment }}
+        run: node scripts/sync-github-env.js --dry-run --check-secrets
+
+  apply:
+    name: Apply to ${{ needs.resolve.outputs.github_environment }}
+    needs: resolve
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    # Gives you a deployment record, and waits for approval if the environment
+    # has required reviewers.
+    environment: ${{ needs.resolve.outputs.github_environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Fail early if the sync token is missing
+        env:
+          ENV_SYNC_TOKEN: ${{ secrets.ENV_SYNC_TOKEN }}
+        run: |
+          if [ -z "$ENV_SYNC_TOKEN" ]; then
+            echo "::error title=ENV_SYNC_TOKEN not set::The built-in GITHUB_TOKEN cannot write environment variables. Add a PAT with the Environments repository permission (read and write) as the ENV_SYNC_TOKEN secret."
+            exit 1
+          fi
+          echo "Token present (${#ENV_SYNC_TOKEN} chars)."
+
+      - name: Sync variables
+        id: sync
+        env:
+          ENV_SYNC_TOKEN: ${{ secrets.ENV_SYNC_TOKEN }}
+          ENV_TARGET: ${{ needs.resolve.outputs.environment }}
+        run: node scripts/sync-github-env.js --check-secrets ${{ (inputs.prune && '--prune') || '' }}
+
+      - name: Result
+        run: |
+          echo "created   = ${{ steps.sync.outputs.created }}"
+          echo "updated   = ${{ steps.sync.outputs.updated }}"
+          echo "unchanged = ${{ steps.sync.outputs.unchanged }}"
+
+  # The real proof: this job never reads the JSON. Everything it sees comes from
+  # GitHub's own `vars` context for the environment.
+  confirm:
+    name: Confirm via vars context
+    needs: [resolve, apply]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve.outputs.github_environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: What GitHub now hands to a workflow
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          echo "$VARS_JSON"
+          node -e "
+            const v = JSON.parse(process.env.VARS_JSON);
+            const names = Object.keys(v);
+            console.log('Environment variables visible via the vars context: ' + names.length);
+            for (const n of names.sort()) console.log('  ' + n + ' = ' + v[n]);
+            const summary = process.env.GITHUB_STEP_SUMMARY;
+            if (summary) require('node:fs').appendFileSync(summary,
+              '## vars context after sync\n\n' + names.sort().map(n => '- \`' + n + '\` = \`' + v[n] + '\`').join('\n') + '\n');
+          "

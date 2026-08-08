@@ -14,6 +14,34 @@ const KNOWN = new Map(ENV_SCHEMA.map((e) => [e.name, e]));
 const SECRET_NAMES = new Set(ENV_SCHEMA.filter((e) => e.secret).map((e) => e.name));
 const REQUIRED_VARS = ENV_SCHEMA.filter((e) => e.required && !e.secret).map((e) => e.name);
 
+/** Names that suggest a credential. Warn only: the name alone is not proof. */
+const CREDENTIAL_NAME = /(SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY|_TOKEN|API_KEY)/i;
+
+/**
+ * Hard-fails on values that match the shape of a real credential, so a genuine
+ * key can never be committed while obvious placeholders still pass.
+ */
+function looksLikeRealCredential(name, value) {
+  const patterns = [
+    [/^(AKIA|ASIA)[0-9A-Z]{16}$/, 'AWS access key ID'],
+    [/^(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}$/, 'GitHub token'],
+    [/^github_pat_[A-Za-z0-9_]{20,}$/, 'GitHub fine-grained token'],
+    [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, 'private key'],
+    [/^xox[abprs]-[A-Za-z0-9-]{10,}$/, 'Slack token'],
+    [/^AIza[0-9A-Za-z_-]{35}$/, 'Google API key'],
+    [/^sk-[A-Za-z0-9]{20,}$/, 'OpenAI-style API key'],
+    [/^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\./, 'JWT'],
+  ];
+  for (const [pattern, label] of patterns) if (pattern.test(value)) return label;
+
+  // A long, high-entropy string under a credential-ish name (e.g. a 40-char
+  // AWS secret access key) is treated as real.
+  if (CREDENTIAL_NAME.test(name) && /^[A-Za-z0-9/+=_-]{32,}$/.test(value) && /[a-z]/.test(value) && /[A-Z0-9]/.test(value)) {
+    return 'high-entropy credential';
+  }
+  return undefined;
+}
+
 const errors = [];
 const warnings = [];
 const branchOwners = new Map();
@@ -62,7 +90,18 @@ for (const dir of readdirSync(ENV_ROOT, { withFileTypes: true })) {
   const variables = def.variables ?? {};
   for (const [name, value] of Object.entries(variables)) {
     if (!KNOWN.has(name)) {
-      warnings.push(`${rel}: "${name}" is not in ENV_SCHEMA (src/config.js) and will be ignored by the app`);
+      warnings.push(
+        `${rel}: "${name}" is not in ENV_SCHEMA (src/config.js), so the app ignores it. It is still synced to the GitHub Environment.`
+      );
+    }
+    if (CREDENTIAL_NAME.test(name)) {
+      warnings.push(
+        `${rel}: "${name}" is named like a credential. This block is committed in plain text and synced to GitHub Environment *variables*, which are not secret. Move real credentials to the "secrets" list.`
+      );
+    }
+    const leak = looksLikeRealCredential(name, String(value));
+    if (leak) {
+      errors.push(`${rel}: "${name}" looks like a real ${leak}. Never commit credential values; list the name under "secrets" instead.`);
     }
     if (SECRET_NAMES.has(name)) {
       errors.push(`${rel}: "${name}" is a secret and must never appear in a committed variables block`);
