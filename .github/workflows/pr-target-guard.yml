@@ -1,0 +1,57 @@
+name: PR target guard
+
+# Enforces the promotion ladder:
+#
+#   feature/* (e.g. dev-env-add) --> dev --> stage --> prod --> main
+#
+# A pull request that skips a rung fails this check, so it cannot be merged
+# once "Correct base branch" is a required status check.
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  check-base:
+    name: Correct base branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate base and head branches
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          # Only the branch listed here may open a pull request into each base.
+          case "$BASE" in
+            main)  allowed="prod"  ;;
+            prod)  allowed="stage" ;;
+            stage) allowed="dev"   ;;
+            dev)   allowed="*"     ;;  # any feature branch may target dev
+            *)
+              echo "::error title=Unknown base branch::'$BASE' is not part of the promotion flow (dev, stage, prod, main)."
+              exit 1
+              ;;
+          esac
+
+          if [ "$allowed" = "*" ]; then
+            echo "OK: '$HEAD' -> '$BASE' (dev accepts any feature branch)."
+            exit 0
+          fi
+
+          if [ "$HEAD" != "$allowed" ]; then
+            echo "::error title=Wrong base branch::'$HEAD' cannot be merged into '$BASE'. Only '$allowed' may target '$BASE'. Feature branches belong in a pull request against 'dev'."
+            {
+              echo "## Wrong base branch"
+              echo ""
+              echo "\`$HEAD\` targets \`$BASE\`, but only \`$allowed\` may target \`$BASE\`."
+              echo ""
+              echo "Promotion flow: \`feature/*\` -> \`dev\` -> \`stage\` -> \`prod\` -> \`main\`"
+              echo ""
+              echo "Change the base of this pull request to \`dev\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "OK: '$HEAD' -> '$BASE'."

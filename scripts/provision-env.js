@@ -18,14 +18,13 @@
  *   node scripts/provision-env.js --branch stage --summary
  *   node scripts/provision-env.js --env dev --write-dotenv
  */
-import { readFileSync, writeFileSync, appendFileSync, readdirSync, existsSync } from 'node:fs';
+import { writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execSync } from 'node:child_process';
 import { fingerprint } from '../src/config.js';
+import { loadDefinitions, resolveTarget, EnvDefError } from '../src/env-defs.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const ENV_ROOT = join(ROOT, 'github-env');
 
 // ---------------------------------------------------------------- args
 const argv = process.argv.slice(2);
@@ -44,74 +43,6 @@ const fail = (message, hint) => {
   process.exit(1);
 };
 
-// ---------------------------------------------------------------- discover
-function loadDefinitions() {
-  if (!existsSync(ENV_ROOT)) fail(`missing github-env/ folder at ${ENV_ROOT}`);
-
-  const defs = [];
-  for (const dir of readdirSync(ENV_ROOT, { withFileTypes: true })) {
-    if (!dir.isDirectory()) continue;
-    const file = join(ENV_ROOT, dir.name, 'env.json');
-    if (!existsSync(file)) continue;
-
-    let json;
-    try {
-      json = JSON.parse(readFileSync(file, 'utf8'));
-    } catch (err) {
-      fail(`${dir.name}/env.json is not valid JSON: ${err.message}`);
-    }
-
-    for (const key of ['name', 'branch', 'githubEnvironment', 'variables', 'secrets']) {
-      if (json[key] === undefined) fail(`${dir.name}/env.json is missing required key "${key}"`);
-    }
-    if (json.name !== dir.name) {
-      fail(`${dir.name}/env.json declares name "${json.name}" but lives in folder "${dir.name}"`);
-    }
-    if (typeof json.variables !== 'object' || Array.isArray(json.variables)) {
-      fail(`${dir.name}/env.json "variables" must be an object`);
-    }
-    if (!Array.isArray(json.secrets)) fail(`${dir.name}/env.json "secrets" must be an array`);
-
-    defs.push({ ...json, dir: dir.name, file });
-  }
-
-  if (!defs.length) fail('no github-env/<name>/env.json files found');
-  return defs;
-}
-
-function currentBranch() {
-  if (flag('branch')) return flag('branch');
-  if (process.env.GITHUB_HEAD_REF) return process.env.GITHUB_HEAD_REF; // pull_request
-  if (process.env.GITHUB_REF_NAME) return process.env.GITHUB_REF_NAME;
-  try {
-    return execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  } catch {
-    return undefined;
-  }
-}
-
-function resolveTarget(defs) {
-  const explicit = flag('env') ?? process.env.ENV_TARGET;
-  if (explicit) {
-    const found = defs.find((d) => d.name === explicit);
-    if (!found) fail(`unknown environment "${explicit}"`, `Available: ${defs.map((d) => d.name).join(', ')}`);
-    return { def: found, via: `--env ${explicit}` };
-  }
-
-  const branch = currentBranch();
-  if (!branch) fail('could not determine the target environment', 'Pass --env <name> or --branch <name>.');
-
-  const branches = (d) => (Array.isArray(d.branch) ? d.branch : [d.branch]);
-  const found = defs.find((d) => branches(d).includes(branch));
-  if (!found) {
-    fail(
-      `branch "${branch}" is not mapped to any environment`,
-      `Mapped branches: ${defs.map((d) => `${branches(d).join('|')} -> ${d.name}`).join(', ')}`
-    );
-  }
-  return { def: found, via: `branch "${branch}"` };
-}
-
 // ---------------------------------------------------------------- merge
 function parseContext(name) {
   const raw = process.env[name];
@@ -125,8 +56,16 @@ function parseContext(name) {
   }
 }
 
-const defs = loadDefinitions();
-const { def, via } = resolveTarget(defs);
+let def;
+let via;
+try {
+  const defs = loadDefinitions();
+  ({ def, via } = resolveTarget(defs, { env: flag('env'), branch: flag('branch') }));
+} catch (err) {
+  if (err instanceof EnvDefError) fail(err.message, err.hint);
+  throw err;
+}
+
 const githubVars = parseContext('VARS_CONTEXT');
 const githubSecrets = parseContext('SECRETS_CONTEXT');
 
@@ -269,7 +208,11 @@ if (has('summary') && process.env.GITHUB_STEP_SUMMARY) {
   );
 }
 
-if (missingSecrets.length) {
+// --skip-secret-check: for jobs that only need the branch -> environment
+// mapping and deliberately run without any secrets bound.
+if (missingSecrets.length && has('skip-secret-check')) {
+  console.log(`\nSkipping secret check (--skip-secret-check). Not provisioned: ${missingSecrets.join(', ')}\n`);
+} else if (missingSecrets.length) {
   if (inActions) {
     for (const name of missingSecrets) {
       console.log(
